@@ -2,7 +2,6 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import chokidar, { type FSWatcher } from "chokidar";
 import type {
   ActivityHydrationProgress,
   ActivityBinsMode,
@@ -36,6 +35,13 @@ import { ParserRegistry } from "./parsers/index.js";
 import { loadPricedConfig } from "./pricingCache.js";
 import { deriveSessionMetrics, type SessionUsagePoint } from "./metrics.js";
 import { redactEvents } from "./redaction.js";
+import {
+  createTraceWatcher,
+  defaultTraceWatchStrategy,
+  dropNestedRoots,
+  type TraceWatcher,
+  type TraceWatchStrategy,
+} from "./traceWatcher.js";
 import { asRecord, asString, expandHome, nowMs, stableId } from "./utils.js";
 
 const EVENT_KIND_KEYS: EventKind[] = [
@@ -60,7 +66,6 @@ const DIRTY_BATCH_LIMIT = 64;
 const DIRTY_REFRESH_DELAY_MS = 25;
 const WATCH_WRITE_STABILITY_MIN_MS = 35;
 const WATCH_WRITE_STABILITY_MAX_MS = 75;
-const WATCH_WRITE_POLL_INTERVAL_MS = 20;
 const STARTUP_RECENT_TRACE_LIMIT = 120;
 const BACKGROUND_HYDRATE_BATCH_SIZE = 25;
 const BACKGROUND_HYDRATE_DELAY_MS = 25;
@@ -807,6 +812,11 @@ function splitCompleteJsonlText(chunk: string): { completeText: string; pendingT
   return { completeText, pendingText };
 }
 
+export interface TraceIndexOptions {
+  /** Defaults to the strategy that suits the platform. */
+  watchStrategy?: TraceWatchStrategy;
+}
+
 export class TraceIndex extends EventEmitter {
   private readonly parserRegistry = new ParserRegistry();
   private config: AppConfig;
@@ -814,7 +824,8 @@ export class TraceIndex extends EventEmitter {
   private pathToId = new Map<string, string>();
   private discoveredFilesById = new Map<string, DiscoveredTraceFile>();
   private cursorById = new Map<string, ParserCursorState>();
-  private watcher: FSWatcher | null = null;
+  private watcher: TraceWatcher | null = null;
+  private readonly watchStrategy: TraceWatchStrategy;
   private timer: NodeJS.Timeout | null = null;
   private streamVersion = 0;
   private started = false;
@@ -850,9 +861,10 @@ export class TraceIndex extends EventEmitter {
   };
   private lastFullRefreshAtMs = 0;
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, options: TraceIndexOptions = {}) {
     super();
     this.config = config;
+    this.watchStrategy = options.watchStrategy ?? defaultTraceWatchStrategy();
     this.adaptiveIntervalMs = this.computeBaseIntervalMs();
   }
 
@@ -1168,22 +1180,7 @@ export class TraceIndex extends EventEmitter {
       WATCH_WRITE_STABILITY_MIN_MS,
       Math.min(WATCH_WRITE_STABILITY_MAX_MS, debounceMs),
     );
-    this.watcher = chokidar.watch(roots, {
-      ignoreInitial: true,
-      ignored: (watchPath) => isInternalAgentLensTracePath(String(watchPath)),
-      persistent: true,
-      followSymlinks: false,
-      awaitWriteFinish: {
-        stabilityThreshold: writeStabilityMs,
-        pollInterval: WATCH_WRITE_POLL_INTERVAL_MS,
-      },
-    });
-
-    const onDirty = (rawPath: string): void => {
-      if (isInternalAgentLensTracePath(rawPath)) return;
-      const normalized = rawPath.toLowerCase();
-      if (!normalized.endsWith(".jsonl") && !normalized.endsWith(".json") && !normalized.endsWith(".txt")) return;
-      const resolvedPath = path.resolve(rawPath);
+    const onDirty = (resolvedPath: string): void => {
       const normalizedResolvedPath = resolvedPath.replace(/\\/g, "/");
       const opencodeSessionPaths = this.resolveOpencodeSessionPathsForDirtyPath(resolvedPath);
       const candidatePaths = opencodeSessionPaths.length > 0 ? opencodeSessionPaths : [resolvedPath];
@@ -1199,11 +1196,12 @@ export class TraceIndex extends EventEmitter {
       this.perf.dirtyPathQueue = this.dirtyPaths.size;
       this.scheduleNextRefresh(DIRTY_REFRESH_DELAY_MS);
     };
-    this.watcher.on("add", onDirty);
-    this.watcher.on("change", onDirty);
-    this.watcher.on("unlink", onDirty);
-    this.watcher.on("error", () => {
-      // Fallback periodic full-rescan handles watcher misses.
+    this.watcher = createTraceWatcher({
+      roots,
+      strategy: this.watchStrategy,
+      writeStabilityMs,
+      onChange: onDirty,
+      onRootAttached: () => void this.triggerRefresh(true),
     });
   }
 
@@ -1252,7 +1250,7 @@ export class TraceIndex extends EventEmitter {
         dedup.add(path.resolve(expandHome(root)));
       }
     }
-    return Array.from(dedup.values());
+    return dropNestedRoots(Array.from(dedup.values()));
   }
 
   private resolveOpencodeSessionPathsForDirtyPath(filePath: string): string[] {
