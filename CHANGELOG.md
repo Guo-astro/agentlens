@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [TBD]
+### Added
+- Antigravity sessions now show tokens, model share, context use and cost, read from the model and token counts that Antigravity CLI 1.5 writes on each response row. A model id with a reasoning effort suffix (`gemini-4-hydrogen-high`) is priced as the model itself.
+
+### Changed
+- Refreshed bundled pricing from models.dev (2026-12-04): adds Gemini 4 Neon ($3 / $15 per 1M input / output tokens), and Gemini 4 Argon and Carbon move from $2 / $10 to $4 / $20.
+- Antigravity user rows show what the user typed, without the `<USER_REQUEST>` wrapper and the metadata blocks Antigravity appends.
+- On macOS the server watches each trace root with one recursive watch instead of one watch per directory and file. It no longer holds a file handle per watched file (about 10,000 on a large trace history).
+
+### Fixed
+- A session started while the server runs is indexed right away on macOS. With one watch per directory, any new directory made the watcher lose the events of the following moments, so a session whose own directories appeared then (Antigravity conversations in particular) stayed unknown until the 30-minute full rescan.
+- A live Antigravity transcript is no longer taken for a Gemini session: a session log directory inside another one (`~/.gemini/antigravity-cli` in `~/.gemini`) owns its files. Antigravity's `history.jsonl` no longer shows up as an empty Gemini trace.
+- A `/trace-file/<path>` link opens that file. It used to open the newest session instead whenever the live stream answered before the trace list, which is the usual order on a large or still warming index.
+
 ## [0.5.0] - 2026-11-20
 ### Added
 - Added an `after` cursor to `GET /api/trace/:id` (and `getTracePage`) that returns only events from a position on, echoed as `afterCursor`, so live clients can tail a session with small incremental requests.
