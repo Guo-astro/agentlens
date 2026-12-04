@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import fg from "fast-glob";
-import type { AgentKind, AppConfig } from "@agentlens/contracts";
+import type { AgentKind, AppConfig, SessionLogDirectoryConfig } from "@agentlens/contracts";
 import { expandHome, stableId } from "./utils.js";
 
 export interface DiscoveredTraceFile {
@@ -23,6 +23,41 @@ export function isInternalAgentLensTracePath(filePath: string): boolean {
 export function isAntigravityTranscriptFullPath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, "/").toLowerCase();
   return normalized.includes("/.gemini/antigravity-cli/brain/") && normalized.endsWith("/transcript_full.jsonl");
+}
+
+export function hasPathSegment(input: string, segment: string): boolean {
+  return path
+    .normalize(input)
+    .split(path.sep)
+    .some((part) => part.toLowerCase() === segment.toLowerCase());
+}
+
+function comparablePath(input: string): string {
+  return path.resolve(input).replace(/\\/g, "/").toLowerCase();
+}
+
+/**
+ * Returns a lookup for the session log directories that own a path: the ones
+ * whose directory is the most specific one containing it. A nested directory
+ * (~/.gemini/antigravity-cli) owns its files, so the broader one around it
+ * (~/.gemini) never claims them.
+ */
+export function sessionLogDirectoryOwners(config: AppConfig): (filePath: string) => SessionLogDirectoryConfig[] {
+  const roots = config.sessionLogDirectories.map((entry) => ({ entry, root: comparablePath(expandHome(entry.directory)) }));
+  return (filePath) => {
+    const target = comparablePath(filePath);
+    const containing = roots.filter(({ root }) => target === root || target.startsWith(`${root}/`));
+    const ownerLength = Math.max(-1, ...containing.map(({ root }) => root.length));
+    return containing.filter(({ root }) => root.length === ownerLength).map(({ entry }) => entry);
+  };
+}
+
+/** Gemini CLI keeps sessions under <home>/tmp; a directory already inside tmp or chats is taken as is. */
+export function isGeminiSessionLogPath(directory: string, filePath: string): boolean {
+  const root = path.resolve(expandHome(directory));
+  if (hasPathSegment(root, "chats") || hasPathSegment(root, "tmp")) return true;
+  const [firstSegment = ""] = path.relative(root, path.resolve(filePath)).split(path.sep);
+  return firstSegment.toLowerCase() === "tmp";
 }
 
 async function discoverProfile(config: AppConfig, profileName: string): Promise<DiscoveredTraceFile[]> {
@@ -74,11 +109,7 @@ async function discoverProfile(config: AppConfig, profileName: string): Promise<
 }
 
 async function discoverSessionLogDirectories(config: AppConfig): Promise<DiscoveredTraceFile[]> {
-  const hasPathSegment = (input: string, segment: string): boolean =>
-    path
-      .normalize(input)
-      .split(path.sep)
-      .some((part) => part.toLowerCase() === segment.toLowerCase());
+  const ownersOf = sessionLogDirectoryOwners(config);
   const isClaudeCompactionSidechainFile = (input: string): boolean => {
     const normalized = input.replace(/\\/g, "/").toLowerCase();
     return normalized.includes("/subagents/") && /\/agent-acompact-[^/]+\.jsonl$/.test(normalized);
@@ -192,6 +223,7 @@ async function discoverSessionLogDirectories(config: AppConfig): Promise<Discove
     for (const filePath of matches) {
       if (isInternalAgentLensTracePath(filePath)) continue;
       if (isAntigravityTranscriptFullPath(filePath)) continue;
+      if (!ownersOf(filePath).includes(entry)) continue;
       if (entry.logType === "claude" && isClaudeCompactionSidechainFile(filePath)) {
         continue;
       }

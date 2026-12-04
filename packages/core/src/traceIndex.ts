@@ -25,8 +25,11 @@ import type {
 } from "@agentlens/contracts";
 import {
   discoverTraceFiles,
+  hasPathSegment,
   isAntigravityTranscriptFullPath,
+  isGeminiSessionLogPath,
   isInternalAgentLensTracePath,
+  sessionLogDirectoryOwners,
   type DiscoveredTraceFile,
 } from "./discovery.js";
 import { ParserRegistry } from "./parsers/index.js";
@@ -1206,11 +1209,6 @@ export class TraceIndex extends EventEmitter {
 
   private collectWatchRoots(): string[] {
     const dedup = new Set<string>();
-    const hasPathSegment = (input: string, segment: string): boolean =>
-      path
-        .normalize(input)
-        .split(path.sep)
-        .some((part) => part.toLowerCase() === segment.toLowerCase());
 
     for (const entry of this.config.sessionLogDirectories) {
       const baseRoot = path.resolve(expandHome(entry.directory));
@@ -1231,6 +1229,10 @@ export class TraceIndex extends EventEmitter {
                 ? hasPathSegment(baseRoot, "storage")
                   ? baseRoot
                   : path.join(baseRoot, "storage")
+              : entry.logType === "gemini"
+                ? hasPathSegment(baseRoot, "tmp") || hasPathSegment(baseRoot, "chats")
+                  ? baseRoot
+                  : path.join(baseRoot, "tmp")
               : entry.logType === "antigravity"
                 ? hasPathSegment(baseRoot, "brain")
                   ? baseRoot
@@ -1527,10 +1529,7 @@ export class TraceIndex extends EventEmitter {
 
   private inferSourceMetadata(filePath: string): Pick<DiscoveredTraceFile, "sourceProfile" | "agentHint" | "parserHint"> | null {
     const normalizedPath = filePath.replace(/\\/g, "/").toLowerCase();
-    for (const entry of this.config.sessionLogDirectories) {
-      const root = path.resolve(expandHome(entry.directory));
-      const normalizedRoot = root.replace(/\\/g, "/").toLowerCase();
-      if (normalizedPath !== normalizedRoot && !normalizedPath.startsWith(`${normalizedRoot}/`)) continue;
+    for (const entry of sessionLogDirectoryOwners(this.config)(filePath)) {
       if (entry.logType === "codex" && !normalizedPath.includes("/sessions/")) continue;
       if (entry.logType === "claude" && !normalizedPath.includes("/projects/")) continue;
       if (entry.logType === "cursor" && (!normalizedPath.includes("/projects/") || !normalizedPath.includes("/agent-transcripts/"))) {
@@ -1539,6 +1538,7 @@ export class TraceIndex extends EventEmitter {
       if (entry.logType === "opencode" && !normalizedPath.includes("/storage/session/") && !normalizedPath.includes("/storage/session_diff/")) {
         continue;
       }
+      if (entry.logType === "gemini" && !isGeminiSessionLogPath(entry.directory, filePath)) continue;
       if (entry.logType === "antigravity" && !/\/brain\/[^/]+\/\.system_generated\/logs\/transcript\.jsonl$/.test(normalizedPath)) {
         continue;
       }
