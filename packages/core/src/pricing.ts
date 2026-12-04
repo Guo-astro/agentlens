@@ -139,6 +139,10 @@ export function normalizePricingModelId(model: string): string {
   const claudeMatch = normalized.match(/^claude-(haiku|sonnet|opus)-4-(5|6)(?:-\d{8})?$/);
   if (claudeMatch) return `claude-${claudeMatch[1]}-4.${claudeMatch[2]}`;
 
+  // Antigravity appends the reasoning effort to the model id (gemini-4-hydrogen-high).
+  const geminiEffortMatch = normalized.match(/^(gemini-.+)-(?:minimal|low|medium|high)$/);
+  if (geminiEffortMatch?.[1]) return geminiEffortMatch[1];
+
   const gpt54Match = normalized.match(/^gpt-5\.4(?:-\d{4}-\d{2}-\d{2})?$/);
   if (gpt54Match) return "gpt-5.4";
 

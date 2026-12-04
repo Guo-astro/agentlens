@@ -629,12 +629,22 @@ function deriveCursorMetrics(events: NormalizedEvent[], config: AppConfig): Sess
   };
 }
 
-function deriveGeminiMetrics(events: NormalizedEvent[], config: AppConfig): SessionMetrics {
+interface RowUsage {
+  model: string;
+  totals: TokenTotals;
+}
+
+/** Sums the usage that log rows report themselves, once per row; `usageOf` returns null for rows without any. */
+function deriveReportedUsageMetrics(
+  events: NormalizedEvent[],
+  config: AppConfig,
+  agent: AgentKind,
+  usageOf: (raw: Record<string, unknown>) => RowUsage | null,
+): SessionMetrics {
   const resolveWindow = contextWindowResolver(config);
   const totals = emptyTokenTotals();
   const modelBreakdown = new Map<string, TokenTotals>();
   let maxContextPct: number | null = null;
-  const seenMessageIds = new Set<string>();
   const seenRows = new Set<Record<string, unknown>>();
   const usagePoints: SessionUsagePoint[] = [];
 
@@ -643,19 +653,11 @@ function deriveGeminiMetrics(events: NormalizedEvent[], config: AppConfig): Sess
     if (seenRows.has(raw)) continue;
     seenRows.add(raw);
 
-    const rawType = asString(raw.type).toLowerCase();
-    if (rawType !== "gemini" && rawType !== "assistant" && rawType !== "model") continue;
-
-    const messageId = asString(raw.id);
-    if (messageId && seenMessageIds.has(messageId)) continue;
-    if (messageId) seenMessageIds.add(messageId);
-
-    const tokens = asRecord(raw.tokens);
-    if (Object.keys(tokens).length === 0) continue;
-    const usageTotals = tokenTotalsFromGeminiTokensRecord(tokens);
+    const usage = usageOf(raw);
+    if (!usage) continue;
+    const { model, totals: usageTotals } = usage;
     addTokenTotals(totals, usageTotals);
 
-    const model = asString(raw.model || raw.modelVersion) || "<unknown>";
     const existing = modelBreakdown.get(model) ?? emptyTokenTotals();
     addTokenTotals(existing, usageTotals);
     modelBreakdown.set(model, existing);
@@ -678,7 +680,7 @@ function deriveGeminiMetrics(events: NormalizedEvent[], config: AppConfig): Sess
       },
       config.cost,
     );
-    const usagePoint = usagePointFromTotals(event, "gemini", model, usageTotals, cost);
+    const usagePoint = usagePointFromTotals(event, agent, model, usageTotals, cost);
     if (usagePoint) usagePoints.push(usagePoint);
   }
 
@@ -697,6 +699,43 @@ function deriveGeminiMetrics(events: NormalizedEvent[], config: AppConfig): Sess
     costEstimateUsd: estimateCost(modelBreakdown, config.cost),
     usagePoints,
   };
+}
+
+function deriveGeminiMetrics(events: NormalizedEvent[], config: AppConfig): SessionMetrics {
+  const seenMessageIds = new Set<string>();
+  return deriveReportedUsageMetrics(events, config, "gemini", (raw) => {
+    const rawType = asString(raw.type).toLowerCase();
+    if (rawType !== "gemini" && rawType !== "assistant" && rawType !== "model") return null;
+
+    const messageId = asString(raw.id);
+    if (messageId && seenMessageIds.has(messageId)) return null;
+    if (messageId) seenMessageIds.add(messageId);
+
+    const tokens = asRecord(raw.tokens);
+    if (Object.keys(tokens).length === 0) return null;
+    return {
+      model: asString(raw.model || raw.modelVersion) || "<unknown>",
+      totals: tokenTotalsFromGeminiTokensRecord(tokens),
+    };
+  });
+}
+
+const ANTIGRAVITY_TOKEN_FIELDS = ["input_tokens", "cache_read_tokens", "output_tokens"];
+
+/** Antigravity CLI (1.5+) puts the model and token counts on each model response row. */
+function deriveAntigravityMetrics(events: NormalizedEvent[], config: AppConfig): SessionMetrics {
+  return deriveReportedUsageMetrics(events, config, "antigravity", (raw) => {
+    if (!ANTIGRAVITY_TOKEN_FIELDS.some((field) => typeof raw[field] === "number")) return null;
+    return {
+      model: asString(raw.model) || "<unknown>",
+      totals: finalizeTokenTotals({
+        ...emptyTokenTotals(),
+        inputTokens: toNumber(raw.input_tokens),
+        cachedReadTokens: toNumber(raw.cache_read_tokens),
+        outputTokens: toNumber(raw.output_tokens),
+      }),
+    };
+  });
 }
 
 function derivePiMetrics(events: NormalizedEvent[], config: AppConfig): SessionMetrics {
@@ -805,6 +844,7 @@ export function deriveSessionMetrics(events: NormalizedEvent[], agent: AgentKind
   if (agent === "cursor") return deriveCursorMetrics(events, config);
   if (agent === "opencode") return deriveOpenCodeMetrics(events, config);
   if (agent === "gemini") return deriveGeminiMetrics(events, config);
+  if (agent === "antigravity") return deriveAntigravityMetrics(events, config);
   if (agent === "pi") return derivePiMetrics(events, config);
   return {
     tokenTotals: emptyTokenTotals(),

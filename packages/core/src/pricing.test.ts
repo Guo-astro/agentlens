@@ -13,6 +13,12 @@ describe("pricing", () => {
     expect(normalizePricingModelId("gpt-5.3-codex")).toBe("gpt-5.3-codex");
   });
 
+  it("prices an Antigravity model id with a reasoning effort suffix as the model itself", () => {
+    expect(normalizePricingModelId("gemini-4-hydrogen-high")).toBe("gemini-4-hydrogen");
+    expect(normalizePricingModelId("gemini-3.5-flash-medium")).toBe("gemini-3.5-flash");
+    expect(normalizePricingModelId("gemini-3.5-flash-lite")).toBe("gemini-3.5-flash-lite");
+  });
+
   it("uses Anthropic split cache write pricing and long-context premiums", () => {
     const config = mergeConfig({
       cost: {
