@@ -2803,6 +2803,26 @@ describe("App sessions list live motion", () => {
     expect(window.location.pathname).toBe(`/trace-file/${encodedPath}`);
   });
 
+  it("keeps a /trace-file/<encoded> deep link when the live stream answers before the trace list", async () => {
+    const tracePage = tracePagesById["trace-a"];
+    if (!tracePage) throw new Error("missing trace-a page");
+    const encodedPath = encodeBase64UrlUtf8(tracePage.summary.path);
+    window.history.replaceState(null, "", `/trace-file/${encodedPath}`);
+
+    render(<App />);
+    const source = MockEventSource.instances[0];
+    if (!source) throw new Error("missing event source");
+    act(() => {
+      source.emit("snapshot", { traces: Object.values(tracesById) });
+    });
+
+    await waitFor(() =>
+      expect(requestedUrls.some((url) => url.includes(`/api/tracefile?path=${encodedPath}`))).toBe(true),
+    );
+    await waitFor(() => expect(document.querySelector(".detail-head-meta")?.textContent).toContain(tracePage.summary.path));
+    expect(window.location.pathname).toBe(`/trace-file/${encodedPath}`);
+  });
+
   it("falls back to latest indexed trace and warns when deep-linked trace file is missing", async () => {
     const missingPath = "/tmp/agentlens-missing-deep-link.jsonl";
     const encodedPath = encodeBase64UrlUtf8(missingPath);
