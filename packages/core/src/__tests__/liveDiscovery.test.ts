@@ -180,6 +180,29 @@ describe("trace watcher", () => {
     }
   });
 
+  it.runIf(process.platform === "darwin")("leaves files written just before it started to the startup scan", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "agentlens-live-"));
+    for (let file = 0; file < 50; file += 1) {
+      await writeFile(path.join(root, `before-${file}.jsonl`), `${ANTIGRAVITY_ROW}\n`, "utf8");
+    }
+    const changed: string[] = [];
+    const watcher = createTraceWatcher({
+      roots: [root],
+      strategy: "recursive",
+      writeStabilityMs: 35,
+      onChange: (filePath) => changed.push(path.basename(filePath)),
+      onRootAttached: () => {},
+    });
+    try {
+      await sleep(300);
+      await writeFile(path.join(root, "after.jsonl"), `${ANTIGRAVITY_ROW}\n`, "utf8");
+      await vi.waitFor(() => expect(changed).toContain("after.jsonl"), { timeout: 3_000 });
+      expect(changed).toEqual(["after.jsonl"]);
+    } finally {
+      await watcher.close();
+    }
+  });
+
   it("reports only trace file types outside agentlens's own runs", () => {
     expect(isTraceCandidatePath("/logs/transcript.jsonl")).toBe(true);
     expect(isTraceCandidatePath("/logs/session.JSON")).toBe(true);

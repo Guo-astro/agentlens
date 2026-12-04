@@ -1,4 +1,5 @@
 import { watch, type FSWatcher as NodeFsWatcher } from "node:fs";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import chokidar from "chokidar";
 import { isInternalAgentLensTracePath } from "./discovery.js";
@@ -54,12 +55,28 @@ export function dropNestedRoots(roots: string[]): string[] {
   return unique.filter((root) => !unique.some((other) => other !== root && root.startsWith(`${other}${path.sep}`)));
 }
 
+/** True when the file last changed before `sinceMs`. A missing file counts as changed: it was removed. */
+async function isUnchangedSince(filePath: string, sinceMs: number): Promise<boolean> {
+  try {
+    return (await stat(filePath)).ctimeMs < sinceMs;
+  } catch {
+    return false;
+  }
+}
+
 function watchRecursively(options: TraceWatcherOptions): TraceWatcher {
   const watchers = new Map<string, NodeFsWatcher>();
   const settling = new Map<string, { timer: NodeJS.Timeout; firstChangeAtMs: number }>();
   let closed = false;
 
-  const reportWhenStable = (filePath: string): void => {
+  // A new watch also gets the events of the moments before it started. Those
+  // changes are the startup scan's: reporting them would hydrate files early.
+  const report = async (filePath: string, watchingSinceMs: number): Promise<void> => {
+    if (await isUnchangedSince(filePath, watchingSinceMs)) return;
+    if (!closed) options.onChange(filePath);
+  };
+
+  const reportWhenStable = (filePath: string, watchingSinceMs: number): void => {
     const pending = settling.get(filePath);
     if (pending) clearTimeout(pending.timer);
     const firstChangeAtMs = pending?.firstChangeAtMs ?? Date.now();
@@ -67,17 +84,19 @@ function watchRecursively(options: TraceWatcherOptions): TraceWatcher {
     const delayMs = Math.max(0, Math.min(options.writeStabilityMs, latestReportAtMs - Date.now()));
     const timer = setTimeout(() => {
       settling.delete(filePath);
-      options.onChange(filePath);
+      void report(filePath, watchingSinceMs);
     }, delayMs);
     settling.set(filePath, { timer, firstChangeAtMs });
   };
 
   const attach = (root: string): boolean => {
+    // Date.now() drops the fraction: the next millisecond is the first one fully after this point.
+    const watchingSinceMs = Date.now() + 1;
     try {
       const watcher = watch(root, { recursive: true, persistent: true }, (_event, fileName) => {
         if (closed || !fileName) return;
         const filePath = path.join(root, fileName.toString());
-        if (isTraceCandidatePath(filePath)) reportWhenStable(filePath);
+        if (isTraceCandidatePath(filePath)) reportWhenStable(filePath, watchingSinceMs);
       });
       // A removed root stops its watch; the retry below picks it up again.
       watcher.on("error", () => {
